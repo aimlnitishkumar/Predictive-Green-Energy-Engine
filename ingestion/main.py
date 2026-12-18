@@ -13,6 +13,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
+from django.db.models import Count
 from django.utils.text import slugify
 from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -44,7 +45,11 @@ app.add_middleware(
     allow_origins=[
         origin.strip()
         for origin in os.getenv(
-            "CORS_ORIGINS", "http://localhost:3000,http://localhost:5173"
+            "CORS_ORIGINS",
+            (
+                "http://localhost:3000,http://127.0.0.1:3000,"
+                "http://localhost:5173,http://127.0.0.1:5173"
+            ),
         ).split(",")
         if origin.strip()
     ],
@@ -391,7 +396,12 @@ def ingest_readings(
             EnergyReading.objects.bulk_create(
                 readings,
                 update_conflicts=True,
-                update_fields=["energy_consumed_kwh", "energy_generated_kwh", "quality"],
+                update_fields=[
+                    "energy_consumed_kwh",
+                    "energy_generated_kwh",
+                    "quality",
+                    "ingested_at",
+                ],
                 unique_fields=["tenant", "meter", "timestamp"],
                 batch_size=1_000,
             )
@@ -426,12 +436,26 @@ def dashboard_overview(
         timestamp__gte=start,
         timestamp__lt=now,
     ).order_by("timestamp", "meter_id")
-    if not readings.exists():
-        raise HTTPException(status_code=404, detail="No readings available for tenant")
 
     service = CarbonCalculationService(tenant.grid_emission_factor_kgco2_per_kwh)
     intervals = service.aggregate_intervals(readings.iterator(chunk_size=5_000))
     summary = service.calculate_intervals(intervals)
+    quality_counts = {
+        item["quality"]: item["count"]
+        for item in readings.order_by().values("quality").annotate(count=Count("id"))
+    }
+    latest_reading = (
+        EnergyReading.objects.filter(tenant=tenant, meter__active=True)
+        .order_by("-timestamp")
+        .first()
+    )
+    latest_ingestion_at = (
+        EnergyReading.objects.filter(tenant=tenant, meter__active=True)
+        .order_by("-ingested_at")
+        .values_list("ingested_at", flat=True)
+        .first()
+    )
+    reading_count = sum(quality_counts.values())
     points = []
     for timestamp, (consumed, generated) in sorted(intervals.items()):
         match = service.match_interval(timestamp, consumed, generated)
@@ -448,6 +472,19 @@ def dashboard_overview(
         "tenant": tenant.name,
         "tenant_id": str(tenant.id),
         "updated_at": now.isoformat(),
+        "latest_reading_at": (
+            latest_reading.timestamp.isoformat() if latest_reading else None
+        ),
+        "latest_ingested_at": (
+            latest_ingestion_at.isoformat() if latest_ingestion_at else None
+        ),
+        "active_meter_count": Meter.objects.filter(tenant=tenant, active=True).count(),
+        "reading_count": reading_count,
+        "measured_reading_count": quality_counts.get("measured", 0),
+        "estimated_reading_count": quality_counts.get("estimated", 0),
+        "other_quality_reading_count": reading_count
+        - quality_counts.get("measured", 0)
+        - quality_counts.get("estimated", 0),
         "totals": {
             "consumed_kwh": float(summary.consumed_kwh),
             "renewable_kwh": float(summary.generated_kwh),

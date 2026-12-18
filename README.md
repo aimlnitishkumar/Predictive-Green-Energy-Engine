@@ -33,7 +33,7 @@ docker compose up --build
 
 Django is available on `http://localhost:8000`; the MRV command center is available on `http://localhost:3000`; ingestion is available on `http://localhost:8001`.
 
-The dashboard uses live API data when a tenant has readings. With an empty database it renders a clearly labeled demo workspace so the interface can be evaluated immediately.
+The authenticated dashboard reads tenant-scoped meter data from the API and refreshes it every 30 seconds. If the API is unavailable, the dashboard marks the connection as unavailable and does not substitute sample values. Workspaces without readings show an empty state until a meter integration posts data. The dashboard also displays reading freshness and source-reported quality labels; these labels are not independent certification of meter provenance.
 
 For frontend-only development:
 
@@ -134,7 +134,7 @@ strings where precision should be retained.
 | `GET`, `POST` | `/v1/tenants/{tenant_id}/meters` | List or register meters |
 | `PATCH`, `DELETE` | `/v1/tenants/{tenant_id}/meters/{meter_id}` | Update or deactivate a meter |
 | `GET`, `POST` | `/v1/energy/readings` | Query paginated readings or ingest a batch |
-| `GET` | `/v1/dashboard/overview` | Tenant summary and interval chart series |
+| `GET` | `/v1/dashboard/overview` | Tenant summary, interval chart series, reading freshness, meter count, and source-labeled quality counts |
 | `POST` | `/v1/reports/carbon` | Queue a UTC daily/monthly carbon report |
 | `GET` | `/v1/reports?tenant_id={uuid}` | List recent report jobs |
 | `GET` | `/v1/reports/{report_id}` | Read report-job status and completed result |
@@ -180,7 +180,11 @@ include a timezone, values must be non-negative, and a request cannot include
 the same instant more than once. `GET /v1/energy/readings` supports
 `tenant_id`, `meter_external_id`, `start`, `end`, `limit` (up to 5,000), and
 `offset` filters. `GET /v1/dashboard/overview` accepts `tenant_id` and a
-1–168-hour window.
+1–168-hour window. The dashboard requests the last 24 hours and refreshes every
+30 seconds. Its response includes the latest reading and ingestion timestamps,
+active meter count, interval count, and counts of source-labeled `measured`,
+`estimated`, and other quality labels. Empty workspaces return zero totals and
+no chart points.
 
 Carbon reports run asynchronously. Submit `tenant_id`, timezone-aware `start`,
 and `end` to `POST /v1/reports/carbon` (maximum range: 366 days), then poll the
@@ -211,8 +215,11 @@ docker compose exec web python manage.py bootstrap_workspace --tenant-name "Nort
 
 Use the grid emission factor applicable to your location. The owner email must
 belong to an existing API user. The command prints the tenant UUID required by
-the API. Send readings for the meter ID supplied above; the dashboard switches
-from demo data to live data once readings are available.
+the API. Send readings for the meter ID supplied above; the dashboard displays
+live data when the API receives readings. Ingestion validates tenant membership,
+an active meter, timezone-aware timestamps, non-negative energy, and unique
+instants within each submitted batch. The `quality` field is supplied by the
+source integration and is not independently authenticated.
 
 The Compose services wait for PostgreSQL, Redis, migrations, and the ingestion
 health check before starting their dependents. To use a non-default API URL in
